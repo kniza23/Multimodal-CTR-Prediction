@@ -277,4 +277,4 @@ can still appear between runs because of non-deterministic GPU operations.
 
 ## Author
 
-[Your name] - [Your university / program] - [Link to your video]
+[Kenza Bousbaa] - [FSDM/Master Mlaim] - [Link to your video]
