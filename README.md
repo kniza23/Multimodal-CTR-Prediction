@@ -1,280 +1,252 @@
-# Multimodal CTR Prediction on MicroLens-1M
+# 🎯 Prédiction du CTR avec un modèle hybride de Deep Learning
 
-Click-through rate (CTR) prediction for the **MM-CTR challenge (Task 1&2)**.
-The model predicts the probability that a user clicks on a video, using the user's
-interaction history and the pre-extracted multimodal item embeddings provided with the dataset.
+## 📌 Présentation du projet
 
-**Validation AUC: 0.8217**
+Ce projet consiste à prédire la probabilité qu'un utilisateur clique sur une vidéo proposée (CTR : Click-Through Rate).
 
----
+Pour réaliser cette prédiction, nous avons développé une architecture hybride de Deep Learning combinant plusieurs mécanismes complémentaires :
 
-## Table of contents
-1. [Overview](#overview)
-2. [Dataset](#dataset)
-3. [Model architecture](#model-architecture)
-4. [Training setup](#training-setup)
-5. [Results](#results)
-6. [Project structure](#project-structure)
-7. [How to run](#how-to-run)
-8. [Reproducibility](#reproducibility)
-9. [Possible improvements](#possible-improvements)
-10. [References](#references)
+- **Transformer Encoder** : modélisation du comportement séquentiel de l'utilisateur.
+- **Target-Aware Attention** : identification des interactions les plus pertinentes par rapport à la vidéo cible.
+- **DCN-V2 (Deep & Cross Network Version 2)** : apprentissage explicite des interactions entre les caractéristiques.
+- **MLP (Multi-Layer Perceptron)** : apprentissage des relations non linéaires entre les caractéristiques.
+
+Notre approche réutilise les embeddings multimodaux préparés dans la tâche 1, puis les affine pendant l'entraînement du modèle CTR.
 
 ---
 
-## Overview
+## 🏗️ Architecture globale du modèle
 
-**Task.** Given a user, their last interacted videos and a target video, predict the click
-probability. The metric is the **AUC** (Area Under the ROC Curve).
+Le pipeline de notre modèle est présenté ci-dessous :
 
-**Approach.**
-- The pre-extracted 128-dimensional multimodal item embeddings provided with the dataset are
-  used as the item representation, and they are fine-tuned during training.
-- Item **tags** and **time gaps** between past interactions and the current event are added
-  as extra signals.
-- A Transformer encodes the user history, a target-aware attention builds the user interest,
-  and two parallel branches (DCN-V2 and MLP) produce the final prediction.
+![Architecture du modèle CTR](images/architecture_pipeline.png)
+
+Le fonctionnement général suit les étapes suivantes :
+
+1. Représentation de la vidéo cible et de l'historique utilisateur.
+2. Ajout des informations temporelles et positionnelles.
+3. Traitement de l'historique avec le Transformer Encoder.
+4. Identification des interactions pertinentes avec Target-Aware Attention.
+5. Combinaison des caractéristiques (Feature Concatenation).
+6. Apprentissage parallèle avec DCN-V2 et MLP.
+7. Fusion des résultats et prédiction finale du CTR.
 
 ---
 
-## Dataset
+## 📂 1. Données utilisées
 
-The data comes from **MicroLens-1M**, as used in the challenge
-(https://www.codabench.org/competitions/5372/). It is **not included** in this repository.
+Le projet utilise le dataset **MicroLens_1M_x2**, composé principalement de quatre fichiers :
 
-| File | Content |
+| Fichier | Description |
 |---|---|
-| `train.parquet` | Training samples with labels |
-| `valid.parquet` | Validation samples with labels |
-| `test_unlabeled.parquet` | Test samples without labels |
-| `item_info.parquet` | Item metadata: tags and pre-extracted embeddings |
+| `item_info.parquet` | Informations sur les items, embeddings multimodaux et tags |
+| `train.parquet` | Données d'entraînement |
+| `valid.parquet` | Données de validation |
+| `test_unlabeled.parquet` | Données de test sans labels |
 
-**Columns of the interaction files**
+### Les quatre entrées du modèle
 
-| Column | Description |
-|---|---|
-| `user_id` | User identifier (not used by the model) |
-| `item_id` | Target item |
-| `timestamp` | Time of the current event |
-| `hist_seq` | Items previously interacted with by the user |
-| `hist_seq_ts` | Timestamps of those past interactions |
-| `likes_level`, `views_level` | Discretized popularity levels of the target item |
-| `label` | 1 if the user clicked, 0 otherwise |
+Notre modèle exploite quatre types d'informations :
 
-**Columns of `item_info.parquet`**
-
-| Column | Description |
-|---|---|
-| `item_id` | Item identifier |
-| `item_emb_d128` | Pre-extracted 128-d multimodal embedding |
-| `item_tags` | 5 tag ids per item |
-
----
-
-## Model architecture
-
-```
- Target item                      User history (last 50 items)
-      |                                       |
-      |                    +------------------+------------------+
-      |                    |                  |                  |
-      |               item ids          time gaps (log)     positions
-      |                    |                  |                  |
-      v                    v                  v                  v
-+--------------+   +--------------+     +-----------+     +-----------+
-| Item repr.   |   | Item repr.   |     | Linear    |     | Position  |
-| emb + tags   |   | emb + tags   |     | (1 -> 128)|     | embedding |
-+--------------+   +--------------+     +-----------+     +-----------+
-      |                    |                  |                  |
-      |                    +--------- sum ----+------------------+
-      |                                       |
-      |                          +---------------------------+
-      |                          | Transformer encoder       |
-      |                          | 1 layer, 4 heads, pre-LN  |
-      |                          +---------------------------+
-      |                                       |
-      +----------> Target-aware attention <---+
-                          |
-                    user interest
-                          |
-   [target, interest, target*interest, |target-interest|,
-    likes/views, last time gap, history length]       (516 dims)
-                          |
-              +-----------+-----------+
-              |                       |
-        DCN-V2 (2 layers)          MLP (516-128-64)
-              |                       |
-              +-----------+-----------+
-                          |
-                  Linear -> sigmoid
-                          |
-                  click probability
-```
-
-### 1. Item representation
-Each item is represented by the sum of:
-- its **pre-extracted 128-d embedding** (initialized from the dataset, fine-tuned during training);
-- a **tag vector**: the 5 tags are embedded (32-d), averaged, and projected to 128-d.
-
-### 2. User history encoder
-The last 50 items of the history (left-padded with zeros) are encoded as follows:
-- **Positional embedding** to keep the order of interactions.
-- **Time-gap embedding**: for each past item, `log(1 + (timestamp - hist_timestamp)) / 10`
-  is projected to 128-d, so the model knows how recent each interaction is.
-- **Transformer encoder**: 1 layer, 4 attention heads, GELU, pre-layer-norm, dropout 0.2.
-  Padding positions are masked.
-
-### 3. Target-aware attention
-The target item acts as a query over the encoded history (scaled dot-product). Past items
-related to the target get a higher weight. The weighted sum is the **user interest vector**.
-
-### 4. Feature interaction
-The following features are concatenated into a 516-dimensional vector:
-
-| Feature | Size |
-|---|---|
-| Target item representation | 128 |
-| User interest | 128 |
-| Target x interest (element-wise product) | 128 |
-| abs(target - interest) | 128 |
-| `likes_level`, `views_level` (scaled) | 2 |
-| Time gap of the most recent interaction | 1 |
-| History length (normalized) | 1 |
-
-### 5. Prediction layers
-Two branches work in parallel on this vector:
-- **DCN-V2** (Deep & Cross Network v2): 2 low-rank cross layers (rank 64) that learn explicit
-  feature crosses.
-- **MLP**: 516 -> 128 -> 64, with batch normalization, SiLU and dropout.
-
-Both outputs are concatenated and passed to a linear layer. A sigmoid gives the click probability.
-
----
-
-## Training setup
-
-| Setting | Value |
-|---|---|
-| Loss | Binary cross-entropy (with logits) |
-| Optimizer | AdamW |
-| Learning rate | 3e-4 for item embeddings, 1e-3 for the other layers |
-| Weight decay | 1e-4 for embeddings, 1e-3 for the other layers |
-| Scheduler | Cosine annealing (final LR 1e-5) |
-| Epochs | 10, with early stopping (patience 3) |
-| Batch size | 4096 |
-| Precision | Mixed precision (fp16) on GPU |
-| Model selection | Best validation AUC |
-| Seed | 42 |
-
-The parquet files are streamed in batches with an `IterableDataset`, so the full dataset
-never needs to fit in memory.
-
----
-
-## Results
-
-**Training log**
-
-| Epoch | Train loss | Val AUC |
+| Entrée | Origine | Rôle |
 |---|---|---|
-| 1 | 0.4604 | 0.7334 |
-| 2 | 0.4349 | 0.7423 |
-| 3 | 0.4232 | 0.7524 |
-| 4 | 0.4038 | 0.7789 |
-| 5 | 0.3813 | 0.7943 |
-| 6 | 0.3646 | 0.8024 |
-| 7 | 0.3519 | 0.8146 |
-| 8 | 0.3423 | 0.8187 |
-| 9 | 0.3357 | 0.8207 |
-| 10 | 0.3321 | **0.8217** |
+| Vidéo cible | Embedding multimodal de 128 dimensions préparé dans la tâche 1, enrichi avec les tags | Représenter la vidéo pour laquelle on prédit un clic |
+| Historique utilisateur | Embeddings des 50 dernières vidéos consultées, issus de la tâche 1 | Représenter les intérêts récents de l'utilisateur |
+| Temps écoulé | Calculé à partir des timestamps des interactions | Prendre en compte l'ancienneté des interactions |
+| Likes et views | Colonnes `likes_level` et `views_level` du dataset de la tâche 2 | Ajouter des informations statistiques complémentaires |
 
-**Experiments**
+### Préparation des informations temporelles et statistiques
 
-| Model | Val AUC |
+**Temps écoulé :**
+
+Les timestamps permettent de calculer le temps écoulé entre chaque interaction de l'historique et le moment de référence de la prédiction.
+
+Nous appliquons une transformation logarithmique avec `log1p`, puis une division par 10 afin de réduire l'échelle des grandes valeurs temporelles.
+
+**Statistiques likes et views :**
+
+Nous récupérons directement les colonnes `likes_level` et `views_level` du dataset, puis nous divisons leurs valeurs par 10 pour faciliter leur exploitation par le modèle.
+
+L'historique de chaque utilisateur est limité à ses **50 dernières interactions**. Les séquences plus courtes sont complétées avec des identifiants de padding.
+
+---
+
+## 🔢 2. Représentation des items
+
+Nous utilisons les embeddings multimodaux de **128 dimensions**, déjà préparés dans la tâche 1.
+
+Ces embeddings sont chargés dans une couche `Embedding` avec `freeze=False`, ce qui permet de les affiner pendant l'entraînement du modèle CTR.
+
+Nous utilisons également les tags des vidéos, représentés par une couche d'embedding, puis projetés dans le même espace de 128 dimensions.
+
+La représentation finale de chaque item combine donc son embedding multimodal et les informations apportées par ses tags.
+
+---
+
+## 🔄 3. Transformer Encoder
+
+L'historique des 50 dernières interactions est traité par un **Transformer Encoder**.
+
+Avant son passage dans le Transformer, nous ajoutons :
+
+- **Les informations positionnelles** : elles permettent de conserver l'ordre des vidéos consultées.
+- **Les informations temporelles** : elles indiquent le temps écoulé depuis chaque interaction.
+
+Le Transformer Encoder apprend ensuite les relations entre les vidéos de l'historique afin de modéliser le comportement séquentiel de l'utilisateur.
+
+### Configuration utilisée
+
+| Paramètre | Valeur |
 |---|---|
-| Transformer + DCN-V2 (embeddings + history only) | 0.7491 |
-| Same, with stronger dropout (0.3) | 0.7438 |
-| + item tags + time gaps (6 epochs) | 0.7901 |
-| + item tags + time gaps (10 epochs) | **0.8217** |
-
-The main gain comes from using information that was available in the data but unused at first:
-**item tags** and **time gaps** between past interactions and the current event.
+| Dimension du modèle | 128 |
+| Nombre de têtes d'attention | 4 |
+| Nombre de couches Encoder | 1 |
+| Dimension Feed Forward | 256 |
+| Dropout | 0.2 |
+| Fonction d'activation | GELU |
 
 ---
 
-## Project structure
+## 🎯 4. Target-Aware Attention
 
-```
-.
-├── mmctr_ctr_prediction.ipynb   # full pipeline
-├── requirements.txt
-└── README.md
-```
+La **Target-Aware Attention** utilise l'embedding de la vidéo cible comme requête (*Query*) pour calculer l'importance des vidéos de l'historique.
 
-Expected folder layout on Google Drive (created by the notebook if missing):
+Elle attribue davantage de poids aux interactions les plus pertinentes par rapport à la vidéo cible.
 
-```
-MMCTR_Work_x2/
-├── data/MicroLens_1M_x2/        # train, valid, test_unlabeled, item_info
-├── models/                      # best_model.pt
-└── predictions/                 # val/test predictions and submission files
-```
+Le résultat est un **vecteur d'intérêt utilisateur**, qui représente les préférences de l'utilisateur par rapport à la vidéo proposée.
 
-**Notebook cells**
+**Exemple :** si la vidéo cible concerne le sport, le mécanisme peut accorder davantage d'importance aux anciennes vidéos sportives consultées par l'utilisateur.
 
-| Cell | Role |
+---
+
+## 🔗 5. Feature Concatenation
+
+Après le Transformer Encoder et la Target-Aware Attention, nous combinons plusieurs caractéristiques pour construire un vecteur de **516 dimensions**.
+
+| Caractéristique | Dimension |
+|---|---:|
+| Embedding de la vidéo cible (`Target`) | 128 |
+| Vecteur d'intérêt (`Interest`) | 128 |
+| Produit élément par élément (`Target × Interest`) | 128 |
+| Différence absolue (`|Target - Interest|`) | 128 |
+| Statistiques likes et views | 2 |
+| Dernier écart temporel | 1 |
+| Longueur de l'historique | 1 |
+| **Total** | **516** |
+
+Cette étape permet de regrouper les informations importantes dans un seul vecteur avant de les transmettre aux deux branches du modèle.
+
+---
+
+## 🧠 6. Branches complémentaires : DCN-V2 et MLP
+
+Le vecteur de 516 dimensions est envoyé vers deux branches parallèles.
+
+### A. DCN-V2 — Deep & Cross Network Version 2
+
+DCN-V2 est utilisé pour apprendre explicitement les interactions entre les différentes caractéristiques.
+
+Il permet notamment de capturer les relations entre la vidéo cible, les intérêts de l'utilisateur et les statistiques.
+
+**Configuration :**
+- Nombre de couches Cross : 2
+- Rang : 64
+- Dropout : 0.2
+
+### B. MLP — Multi-Layer Perceptron
+
+Le MLP est un réseau de neurones composé de plusieurs couches entièrement connectées.
+
+Il permet d'apprendre les relations non linéaires et les combinaisons complexes entre les caractéristiques.
+
+**Architecture utilisée :**
+
+`516 → 128 → 64`
+
+Les couches utilisent notamment Batch Normalization, SiLU et Dropout.
+
+### Pourquoi utiliser les deux branches ?
+
+Les deux branches sont complémentaires :
+
+- **DCN-V2** apprend les interactions explicites entre les caractéristiques.
+- **MLP** apprend les relations non linéaires et complexes.
+
+Leur combinaison permet d'exploiter différents types de relations présentes dans les données.
+
+---
+
+## 📊 7. Fusion et prédiction finale
+
+Les sorties des deux branches sont concaténées :
+
+| Branche | Dimension |
+|---|---:|
+| DCN-V2 | 516 |
+| MLP | 64 |
+| **Vecteur fusionné** | **580** |
+
+Une couche linéaire transforme ensuite ce vecteur en un score (*logit*).
+
+Enfin, nous appliquons une fonction **Sigmoïde** pour obtenir une probabilité comprise entre 0 et 1 :
+
+- Une probabilité proche de 1 indique une forte probabilité de clic.
+- Une probabilité proche de 0 indique une faible probabilité de clic.
+
+---
+
+## ⚙️ 8. Entraînement du modèle
+
+Les principaux paramètres d'entraînement sont :
+
+| Paramètre | Valeur |
 |---|---|
-| 1. Setup | Imports, paths, seed, embedding and tag tables |
-| 2. Dataset and model | Data streaming and model definition |
-| 3. Training / inference | Trains the model, or loads a saved one, then predicts |
-| 4. Submission check | Verifies the submission file |
-| 5. Submission file | Builds `prediction.csv` for the challenge |
+| Fonction de perte | BCEWithLogitsLoss |
+| Optimiseur | AdamW |
+| Scheduler | CosineAnnealingLR |
+| Nombre maximal d'époques | 10 |
+| Batch Size | 4096 |
+| Longueur de l'historique | 50 |
+| Critère de sélection | AUC de validation |
+| Early Stopping | Patience = 3 |
+
+Le meilleur modèle est sélectionné selon son AUC sur l'ensemble de validation.
 
 ---
 
-## How to run
+## 📈 9. Résultats
 
-1. Download the MicroLens-1M (x2) data from the challenge page and place it as shown above.
-2. Open the notebook in **Google Colab** with a **GPU runtime**.
-3. In the first cell, edit `BASE_DIR` to point to your own project folder.
-4. Run all cells.
-   - If `models/best_model.pt` exists, it is loaded and no training is done.
-   - Otherwise the model is trained automatically.
-   - To force retraining, set `TRAIN = True` in the training cell.
+L'évolution de l'entraînement montre une amélioration progressive des performances du modèle.
 
-**Requirements:** see `requirements.txt` (PyTorch, NumPy, pandas, PyArrow, scikit-learn).
+Le meilleur résultat obtenu sur l'ensemble de validation est :
 
-**Submission format:** a CSV file `prediction.csv` with the columns `ID` and `Task1&2`
-(one predicted click probability per test row), zipped for upload to Codabench.
+| Métrique | Résultat |
+|---|---:|
+| **AUC de validation** | **0.8217** |
+| Époque correspondante | 10 |
 
----
+L'AUC (*Area Under the ROC Curve*) mesure la capacité du modèle à distinguer les exemples positifs (clics) des exemples négatifs (non-clics).
 
-## Reproducibility
-
-Random seeds are fixed (`seed = 42`). Small differences in AUC (of the order of 0.001 to 0.003)
-can still appear between runs because of non-deterministic GPU operations.
+Une AUC de **0.8217** indique une bonne capacité de discrimination sur les données de validation.
 
 ---
 
-## Possible improvements
+## 🛠️ 10. Technologies utilisées
 
-- Use the `user_id` feature (only useful if users of the validation and test sets also appear in training).
-- Ensemble several models trained with different seeds.
-- Add a gradient-boosting model on hand-crafted features and blend it with the neural model.
-- Train for more epochs: the validation AUC was still increasing slowly at epoch 10.
-
----
-
-## References
-
-- Wang et al., *DCN V2: Improved Deep & Cross Network and Practical Lessons for Web-scale Learning to Rank Systems*, WWW 2021.
-- Vaswani et al., *Attention Is All You Need*, NeurIPS 2017.
-- Zhou et al., *Deep Interest Network for Click-Through Rate Prediction*, KDD 2018.
-- Ni et al., *A Content-Driven Micro-Video Recommendation Dataset at Scale* (MicroLens), 2023.
-- MM-CTR challenge: https://www.codabench.org/competitions/5372/
+- **Python**
+- **PyTorch**
+- **Pandas**
+- **NumPy**
+- **Scikit-learn**
+- **PyArrow / Parquet**
+- **Google Colab**
 
 ---
 
-## Author
+## 📝 Conclusion
 
-[Kenza Bousbaa] - [FSDM/Master Mlaim] - [Link to your video]
+Ce projet propose une architecture hybride combinant la modélisation séquentielle du Transformer Encoder, l'attention ciblée de Target-Aware Attention et l'apprentissage des interactions avec DCN-V2 et MLP.
+
+L'utilisation des embeddings multimodaux préparés dans la tâche 1, enrichis par les tags, les informations temporelles et les statistiques de likes et de vues, permet de construire une représentation plus complète du contexte utilisateur-vidéo.
+
+Le modèle obtient une **AUC de validation de 0.8217**, montrant des résultats encourageants pour la prédiction du CTR.
