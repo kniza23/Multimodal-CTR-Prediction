@@ -19,7 +19,7 @@ Notre approche réutilise les embeddings multimodaux préparés dans la tâche 1
 
 Le pipeline de notre modèle est présenté ci-dessous :
 
-![Architecture du modèle CTR](images/architecture_pipeline.png)
+![Architecture du modèle CTR](ctr_model_pipeline.png)
 
 Le fonctionnement général suit les étapes suivantes :
 
