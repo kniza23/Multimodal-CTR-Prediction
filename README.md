@@ -87,3 +87,16 @@ AUC measures the model's ability to distinguish between positive interactions (c
 This project combines sequential modeling, target-aware attention, and feature interaction learning to predict user click behavior.
 
 By integrating multimodal embeddings, user history, temporal information, and engagement statistics, the proposed hybrid architecture achieves a validation AUC of **0.8217**.
+
+
+
+
+---
+
+## 📁 Project Resources
+
+- 📓 [Jupyter Notebook – CTR Model Implementation](mmctr_ctr_prediction.ipynb)
+- 🎥 [Hybrid CTR Architecture – Video Explanation](ArchitectureCTR_hybride.mp4)
+- 🖼️ [Model Architecture Diagram](ctr_model_pipeline.png)
+
+---
